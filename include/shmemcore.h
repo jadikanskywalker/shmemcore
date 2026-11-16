@@ -1,0 +1,259 @@
+/*
+ * shmemcore.h -- the minimal contract between a network and an OpenSHMEM 1.4 implementation.
+ *
+ * A network implementer writes a "transport": a description (answers to a few questions) and an
+ * operations table (a few functions). Everything above it (symmetric heap, routing, bootstrap,
+ * staging, barriers) is the layer above, shmemlight. DESIGN.md defines the contract; a "clause"
+ * below refers to it. What is not needed for 1.4 put, get, atomics, fence and flush is in
+ * EXTENSIONS.md.
+ *
+ *   peer       dense number naming a PE that can be the target of an operation
+ *   transport  one network implementation (shm, cxi, fpga)
+ *   interface  one PE's running instance of a transport
+ *   address    opaque bytes telling peers how to reach an interface
+ *   key        opaque bytes telling peers how to access registered memory
+ *   memory     the transport's handle for registered memory (the local half of a registration)
+ */
+#ifndef SHMEMCORE_H
+#define SHMEMCORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SHMEMC_ABI_VERSION 1
+
+/* ---- Results ------------------------------------------------------------------------------- */
+typedef enum {
+  SHMEMC_OK = 0,
+  SHMEMC_ERR_UNREACHABLE,   /* this transport cannot reach that peer (try another) */
+  SHMEMC_ERR_UNSUPPORTED,   /* not supported by this transport */
+  SHMEMC_ERR_NO_RESOURCES,  /* out of registrations or memory; free something and retry */
+  SHMEMC_ERR_INVALID        /* bad argument */
+} shmemc_result_t;
+
+/* ---- Peers, addresses, keys ---------------------------------------------------------------- */
+typedef uint32_t shmemc_peer_t;    /* dense index 0..peer_count-1 */
+
+/* Opaque bytes whose sizes the transport declares (address_bytes, key_bytes). shmemlight stores
+   them 8-byte aligned and never looks inside. */
+typedef uint8_t shmemc_address_t;  /* address_bytes bytes */
+typedef uint8_t shmemc_key_t;      /* key_bytes bytes */
+
+/* The key of a transport with no memory_register; shmemlight fills it in. Host byte order. */
+typedef struct {
+  uint64_t base;                   /* start of the region at its owner */
+  uint64_t length;                 /* size of the region in bytes */
+} shmemc_default_key_t;
+
+/* ---- Handles ------------------------------------------------------------------------------- */
+typedef struct shmemc_interface *shmemc_interface_t;
+typedef struct shmemc_memory    *shmemc_memory_t;   /* registered memory; made by memory_register */
+
+/* ---- Operation arguments ------------------------------------------------------------------- */
+typedef enum {
+  SHMEMC_ATOMIC_FETCH,         /* result = *target */
+  SHMEMC_ATOMIC_SET,           /* *target = operand */
+  SHMEMC_ATOMIC_SWAP,          /* result = *target; *target = operand */
+  SHMEMC_ATOMIC_COMPARE_SWAP,  /* result = *target; if (*target == compare) *target = operand */
+  SHMEMC_ATOMIC_ADD,           /* *target += operand (result = old value, if wanted) */
+  SHMEMC_ATOMIC_AND,           /* *target &= operand */
+  SHMEMC_ATOMIC_OR,            /* *target |= operand */
+  SHMEMC_ATOMIC_XOR            /* *target ^= operand */
+} shmemc_atomic_op_t;
+
+typedef uint32_t shmemc_atomic_op_set_t;   /* a set of atomic operations; combine with | */
+#define SHMEMC_ATOMIC_OPS_NONE          0u
+#define SHMEMC_ATOMIC_OPS_FETCH         (1u << SHMEMC_ATOMIC_FETCH)
+#define SHMEMC_ATOMIC_OPS_SET           (1u << SHMEMC_ATOMIC_SET)
+#define SHMEMC_ATOMIC_OPS_SWAP          (1u << SHMEMC_ATOMIC_SWAP)
+#define SHMEMC_ATOMIC_OPS_COMPARE_SWAP  (1u << SHMEMC_ATOMIC_COMPARE_SWAP)
+#define SHMEMC_ATOMIC_OPS_ADD           (1u << SHMEMC_ATOMIC_ADD)
+#define SHMEMC_ATOMIC_OPS_AND           (1u << SHMEMC_ATOMIC_AND)
+#define SHMEMC_ATOMIC_OPS_OR            (1u << SHMEMC_ATOMIC_OR)
+#define SHMEMC_ATOMIC_OPS_XOR           (1u << SHMEMC_ATOMIC_XOR)
+
+/* ---- Flush results ------------------------------------------------------------------------- */
+typedef enum {
+  SHMEMC_FLUSH_DONE = 0,        /* complete; the callback is not used */
+  SHMEMC_FLUSH_WILL_CALL_BACK,  /* pending; the transport calls the callback when complete */
+  SHMEMC_FLUSH_CALL_AGAIN       /* pending; call flush again until DONE */
+} shmemc_flush_status_t;
+
+/* May run on any thread, even before flush returns. It only sets a flag; it never calls the
+   transport. */
+typedef void (*shmemc_callback_t)(void *argument);
+
+/* ---- Description: the questions a transport answers ---------------------------------------- */
+
+/* 1. Memory: what the transport can do. A set; combine with |. */
+typedef uint32_t shmemc_memory_support_t;
+#define SHMEMC_MEMORY_NONE          0u    /* neither: any CPU memory is used as it is */
+#define SHMEMC_MEMORY_CAN_REGISTER  0x1u  /* registers memory the caller already has (e.g. a NIC) */
+#define SHMEMC_MEMORY_CAN_ALLOCATE  0x2u  /* allocates memory itself, where it likes (e.g. device-
+                                             attached coherent memory) */
+
+/* 2. Addressing. */
+typedef enum {
+  SHMEMC_ADDRESS_SAME_FOR_ALL = 0,  /* one address for every peer; open returns it */
+  SHMEMC_ADDRESS_PER_PEER           /* one address per peer (connected transports); peer_address */
+} shmemc_address_scope_t;
+
+/* 3. Delivery order of puts and atomics issued on one interface. */
+typedef enum {
+  SHMEMC_ORDER_NONE = 0,  /* unordered; fences do real work */
+  SHMEMC_ORDER_PER_PEER,  /* in issue order to each peer; missing fence_peer is a no-op */
+  SHMEMC_ORDER_GLOBAL     /* in issue order to all peers; every missing fence is a no-op */
+} shmemc_order_t;
+
+/* 4. Progress. */
+typedef enum {
+  SHMEMC_PROGRESS_HARDWARE = 0,  /* transport advances operations; nobody needs to call anything */
+  SHMEMC_PROGRESS_CALLER         /* somebody must call progress to advance operations */
+} shmemc_progress_t;
+
+typedef struct {
+  uint32_t    abi_version;          /* SHMEMC_ABI_VERSION */
+  const char *name;                 /* REQUIRED, e.g. "cxi" */
+  size_t      max_transfer_bytes;   /* REQUIRED: largest put or get in one call */
+
+  /* memory */
+  shmemc_memory_support_t memory_support;  /* zero: NONE */
+  size_t key_bytes;                 /* size of shmemc_key_t; REQUIRED if memory_support != NONE */
+  size_t memory_alignment;          /* alignment of registered memory (0 = none) */
+  size_t max_inline_bytes;          /* largest put source read from unregistered memory */
+
+  /* addressing */
+  size_t address_bytes;             /* size of shmemc_address_t; REQUIRED */
+  shmemc_address_scope_t address_scope;    /* zero: SAME_FOR_ALL */
+
+  shmemc_order_t    order;          /* zero: NONE */
+  shmemc_progress_t progress;       /* zero: HARDWARE */
+
+  /* atomics; a transport that lists any also accepts atomics aimed at its own PE */
+  shmemc_atomic_op_set_t atomic_ops_32;    /* native operations; zero = none; */
+  shmemc_atomic_op_set_t atomic_ops_64;    /* COMPARE_SWAP is the minimum when any is offered */
+} shmemc_transport_description_t;
+/* Every field not marked REQUIRED defaults to zero. */
+
+/* ---- Operations table ---------------------------------------------------------------------- */
+typedef struct {
+  shmemc_peer_t my_peer;            /* this PE's peer number */
+  uint32_t      peer_count;         /* number of peers, this PE included */
+  /* Supplied by caller. The transport calls it on an unrecoverable error that its void calls
+     cannot report (e.g. dead network). It ends the job. */
+  void (*on_fatal_error)(shmemc_interface_t, const char *message);
+} shmemc_open_options_t;
+
+/* Local buffers (put source, get destination, atomic result) are an address plus a memory handle,
+   depending on the memory support:
+     NONE                 the handle is always NULL; any CPU address works
+     REGISTER/ALLOCATE
+        handle non-NULL   the whole buffer lies in memory registered with this interface
+        handle NULL       for a put source of at most max_inline_bytes; read it during the call
+   A REGISTER/ALLOCATE transport never receives a non-registered local memory region of more than
+   max_inline_bytes, and never receives a non-registered remote memory region. */
+
+/* A transport named <name> exports `const shmemc_transport_description_t
+   shmemc_<name>_description` and `const shmemc_operations_t shmemc_<name>_operations`.
+   One line per function says what it is for; API.md has each function's contract. */
+typedef struct shmemc_operations {
+  /* ---- Required ---- */
+
+  /* Open the device; make the interface; return this PE's address. */
+  shmemc_result_t (*open)(const shmemc_open_options_t *options, shmemc_interface_t *interface_out,
+                          shmemc_address_t *my_address);
+
+  /* Record how to reach a peer. Local only. */
+  shmemc_result_t (*peer_connect)(shmemc_interface_t, shmemc_peer_t peer,
+                                  const shmemc_address_t *address);
+
+  /* Start a put or a get; it completes at a flush. */
+  void (*put_nbi)(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key, uint64_t offset,
+                  const void *source, shmemc_memory_t source_memory, size_t bytes);
+  void (*get_nbi)(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key, uint64_t offset,
+                  void *destination, shmemc_memory_t destination_memory, size_t bytes);
+
+  /* Complete every earlier operation (all peers, or one peer). At least one is required. */
+  shmemc_flush_status_t (*flush_global)(shmemc_interface_t, shmemc_callback_t callback,
+                                        void *callback_argument);
+  shmemc_flush_status_t (*flush_peer)(shmemc_interface_t, shmemc_peer_t peer,
+                                      shmemc_callback_t callback, void *callback_argument);
+
+  /* ---- Required when the description indicates so ---- */
+
+  /* address_scope PER_PEER: make the address this PE gives to one peer. */
+  shmemc_result_t (*peer_address)(shmemc_interface_t, shmemc_peer_t peer,
+                                  shmemc_address_t *address_out);
+
+  /* memory_support not NONE: register or allocate memory; return its handle and key. */
+  shmemc_result_t (*memory_register)(shmemc_interface_t, size_t bytes, void **address,
+                                     shmemc_memory_t *memory_out, shmemc_key_t *key_out);
+
+  /* An atomic_ops set not NONE: start an atomic; it completes at a flush. */
+  void (*atomic_nbi)(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key,
+                     uint64_t offset, shmemc_atomic_op_t op, uint32_t width_bytes,
+                     uint64_t operand, uint64_t compare, void *result,
+                     shmemc_memory_t result_memory);
+
+  /* progress CALLER: do pending work. */
+  void (*progress)(shmemc_interface_t);
+
+  /* ---- Optional: NULL means the specified default (API.md, DESIGN.md 5) ---- */
+
+  /* Release everything this interface holds. */
+  void (*close)(shmemc_interface_t);
+
+  /* Undo one memory_register. */
+  void (*memory_release)(shmemc_interface_t, shmemc_memory_t memory);
+
+  /* Make a peer's key usable (attach, open, load). */
+  shmemc_result_t (*key_prepare)(shmemc_interface_t, shmemc_peer_t peer, shmemc_key_t *key);
+
+  /* Undo key_prepare. */
+  void (*key_release)(shmemc_interface_t, shmemc_peer_t peer, shmemc_key_t *key);
+
+  /* Order earlier puts and atomics before later ones (all peers, or one peer). */
+  void (*fence_global)(shmemc_interface_t);
+  void (*fence_peer)(shmemc_interface_t, shmemc_peer_t peer);
+} shmemc_operations_t;
+
+/* ---- Is a transport complete? -------------------------------------------------------------- */
+/* 1 if the table provides everything the description promises, else 0. Run once per transport at
+   start-up and in the conformance tests. */
+static inline int shmemc_transport_is_complete(const shmemc_transport_description_t *description,
+                                               const shmemc_operations_t *operations) {
+  if (description == NULL || operations == NULL) return 0;
+  if (description->abi_version != SHMEMC_ABI_VERSION) return 0;
+  if (description->name == NULL || description->max_transfer_bytes == 0) return 0;
+  if (description->address_bytes == 0) return 0;
+  if (operations->open == NULL || operations->peer_connect == NULL) return 0;
+  if (operations->put_nbi == NULL || operations->get_nbi == NULL) return 0;
+  if (operations->flush_global == NULL && operations->flush_peer == NULL) return 0;
+  if (description->address_scope == SHMEMC_ADDRESS_PER_PEER && operations->peer_address == NULL) {
+    return 0;
+  }
+  if (description->memory_support != SHMEMC_MEMORY_NONE &&
+      (operations->memory_register == NULL || description->key_bytes == 0)) {
+    return 0;
+  }
+  if (description->progress == SHMEMC_PROGRESS_CALLER && operations->progress == NULL) return 0;
+  if (description->atomic_ops_32 != SHMEMC_ATOMIC_OPS_NONE ||
+      description->atomic_ops_64 != SHMEMC_ATOMIC_OPS_NONE) {
+    if (operations->atomic_nbi == NULL) return 0;
+    if (description->atomic_ops_32 != SHMEMC_ATOMIC_OPS_NONE &&
+        (description->atomic_ops_32 & SHMEMC_ATOMIC_OPS_COMPARE_SWAP) == 0) return 0;
+    if (description->atomic_ops_64 != SHMEMC_ATOMIC_OPS_NONE &&
+        (description->atomic_ops_64 & SHMEMC_ATOMIC_OPS_COMPARE_SWAP) == 0) return 0;
+  }
+  return 1;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SHMEMCORE_H */
