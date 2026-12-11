@@ -138,9 +138,8 @@ static inline void shmemc_wait_for_flush_flag(const shmemc_operations_t *ops,
                                               const shmemc_transport_description_t *description,
                                               shmemc_interface_t interface_handle, int *flag) {
   while (!__atomic_load_n(flag, __ATOMIC_ACQUIRE)) {
-    if (description->progress == SHMEMC_PROGRESS_CALLER && ops->progress != NULL) {
-      ops->progress(interface_handle);
-    }
+    (void) description;
+    if (ops->progress != NULL) ops->progress(interface_handle);
   }
 }
 

@@ -125,15 +125,16 @@ DEFINE_DATA_FAKES(alpha)
 DEFINE_DATA_FAKES(beta)
 
 /* ---- Descriptions and tables ---------------------------------------------------------------- */
-#define DESCRIPTION(order_value, progress_value)                                                 \
+#define DESCRIPTION(order_value)                                                                 \
   { .abi_version = SHMEMC_ABI_VERSION, .name = "fake", .max_transfer_bytes = 1,                  \
-    .address_bytes = 1, .order = (order_value), .progress = (progress_value),                    \
+    .address_bytes = 1, .order = (order_value),                                                  \
     .atomic_ops_64 = SHMEMC_ATOMIC_OPS_COMPARE_SWAP }
 
-static const shmemc_transport_description_t d_none   = DESCRIPTION(SHMEMC_ORDER_NONE, SHMEMC_PROGRESS_HARDWARE);
-static const shmemc_transport_description_t d_peer   = DESCRIPTION(SHMEMC_ORDER_PER_PEER, SHMEMC_PROGRESS_HARDWARE);
-static const shmemc_transport_description_t d_global = DESCRIPTION(SHMEMC_ORDER_GLOBAL, SHMEMC_PROGRESS_HARDWARE);
-static const shmemc_transport_description_t d_caller = DESCRIPTION(SHMEMC_ORDER_NONE, SHMEMC_PROGRESS_CALLER);
+static const shmemc_transport_description_t d_none   = DESCRIPTION(SHMEMC_ORDER_NONE);
+static const shmemc_transport_description_t d_peer   = DESCRIPTION(SHMEMC_ORDER_PER_PEER);
+static const shmemc_transport_description_t d_global = DESCRIPTION(SHMEMC_ORDER_GLOBAL);
+/* Caller-driven progress is the progress function in t_caller; the description is plain. */
+static const shmemc_transport_description_t d_caller = DESCRIPTION(SHMEMC_ORDER_NONE);
 
 #define BASE .open = fake_open, .peer_connect = fake_connect, .put_nbi = x_put,                  \
              .get_nbi = x_get, .atomic_nbi = x_atomic
@@ -155,12 +156,12 @@ static const shmemc_operations_t t_caller_peer = { BASE, .flush_peer = fake_flus
 
 /* The two transports of the dispatch list. alpha has only flush_global, beta only flush_peer. */
 const shmemc_transport_description_t shmemc_alpha_description =
-    DESCRIPTION(SHMEMC_ORDER_NONE, SHMEMC_PROGRESS_HARDWARE);
+    DESCRIPTION(SHMEMC_ORDER_NONE);
 const shmemc_operations_t shmemc_alpha_operations = {
   .open = fake_open, .peer_connect = fake_connect, .put_nbi = alpha_put, .get_nbi = alpha_get,
   .atomic_nbi = alpha_atomic, .flush_global = fake_flush_global };
 const shmemc_transport_description_t shmemc_beta_description =
-    DESCRIPTION(SHMEMC_ORDER_NONE, SHMEMC_PROGRESS_HARDWARE);
+    DESCRIPTION(SHMEMC_ORDER_NONE);
 const shmemc_operations_t shmemc_beta_operations = {
   .open = fake_open, .peer_connect = fake_connect, .put_nbi = beta_put, .get_nbi = beta_get,
   .atomic_nbi = beta_atomic, .flush_peer = fake_flush_peer };

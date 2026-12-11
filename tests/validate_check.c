@@ -29,9 +29,9 @@ static void stub_progress(shmemc_interface_t interface_handle) { (void) interfac
 static shmemc_result_t stub_peer_address(shmemc_interface_t i, shmemc_peer_t p, shmemc_address_t *a) {
   (void) i; (void) p; (void) a; return SHMEMC_OK;
 }
-static shmemc_result_t stub_memory_register(shmemc_interface_t i, size_t b, void **a, shmemc_memory_t *m,
-                                            shmemc_key_t *k) {
-  (void) i; (void) b; (void) a; (void) m; (void) k; return SHMEMC_OK;
+static shmemc_result_t stub_memory_register(shmemc_interface_t i, uint32_t r, size_t b, void **a,
+                                            shmemc_memory_t *m, shmemc_key_t *k) {
+  (void) i; (void) r; (void) b; (void) a; (void) m; (void) k; return SHMEMC_OK;
 }
 static shmemc_flush_status_t stub_flush_peer(shmemc_interface_t s, shmemc_peer_t p, shmemc_callback_t c, void *a) {
   (void) s; (void) p; (void) c; (void) a; return SHMEMC_FLUSH_DONE;
@@ -76,9 +76,9 @@ int main(void) {
   memcpy(&d, &shmemc_cma_description, sizeof d);  d.address_bytes = 0;    EXPECT(!shmemc_transport_is_complete(&d, &o));
   memcpy(&d, &shmemc_cma_description, sizeof d);
 
-  /* Functions required by the description: per-peer addresses. */
-  d.address_scope = SHMEMC_ADDRESS_PER_PEER;                              EXPECT(!shmemc_transport_is_complete(&d, &o));
+  /* Per-peer addresses and caller-driven progress are declared by the function alone. */
   o.peer_address = stub_peer_address;                                     EXPECT(shmemc_transport_is_complete(&d, &o));
+  o.progress = stub_progress;                                             EXPECT(shmemc_transport_is_complete(&d, &o));
 
   /* Registration promised, function missing, then present. */
   memcpy(&d, &shmemc_cma_description, sizeof d);
@@ -98,21 +98,20 @@ int main(void) {
   memcpy(&o, &shmemc_fpga_operations, sizeof o);
   d.max_outstanding_operations = 256;                                     EXPECT(shmemc_transport_is_complete(&d, &o));
 
-  /* Caller-driven progress needs the progress function. */
-  memcpy(&d, &shmemc_cma_description, sizeof d);
-  memcpy(&o, &shmemc_cma_operations, sizeof o);
-  d.progress = SHMEMC_PROGRESS_CALLER;                                    EXPECT(!shmemc_transport_is_complete(&d, &o));
-  o.progress = stub_progress;                                             EXPECT(shmemc_transport_is_complete(&d, &o));
 
-  /* Atomics promised without the function; and without the compare-and-swap minimum. */
+  /* Atomics promised without the function; and a width with no step that reads and writes. */
   memcpy(&d, &shmemc_cma_description, sizeof d);
   memcpy(&o, &shmemc_cma_operations, sizeof o);
   d.atomic_ops_64 = SHMEMC_ATOMIC_OPS_COMPARE_SWAP;                       EXPECT(!shmemc_transport_is_complete(&d, &o));
   memcpy(&d, &shmemc_fpga_description, sizeof d);
   memcpy(&o, &shmemc_fpga_operations, sizeof o);
-  d.atomic_ops_64 = SHMEMC_ATOMIC_OPS_ADD;                                EXPECT(!shmemc_transport_is_complete(&d, &o));
+  d.atomic_ops_64 = SHMEMC_ATOMIC_OPS_ADD;                                EXPECT(shmemc_transport_is_complete(&d, &o));   /* fetch-add only (Ultra Ethernet AI Full) */
+  d.atomic_ops_64 = SHMEMC_ATOMIC_OPS_SWAP;                               EXPECT(shmemc_transport_is_complete(&d, &o));
+  d.atomic_ops_64 = SHMEMC_ATOMIC_OPS_FETCH | SHMEMC_ATOMIC_OPS_SET;      EXPECT(!shmemc_transport_is_complete(&d, &o));
+  d.atomic_ops_64 = SHMEMC_ATOMIC_OPS_AND | SHMEMC_ATOMIC_OPS_XOR;        EXPECT(!shmemc_transport_is_complete(&d, &o));
   d.atomic_ops_64 = SHMEMC_ATOMIC_OPS_ADD | SHMEMC_ATOMIC_OPS_COMPARE_SWAP; EXPECT(shmemc_transport_is_complete(&d, &o));
   d.atomic_ops_32 = SHMEMC_ATOMIC_OPS_FETCH;                              EXPECT(!shmemc_transport_is_complete(&d, &o));
+  d.atomic_ops_32 = SHMEMC_ATOMIC_OPS_ADD;                                EXPECT(shmemc_transport_is_complete(&d, &o));
 
   if (failures == 0) printf("validate_check: all checks passed\n");
   return failures == 0 ? 0 : 1;

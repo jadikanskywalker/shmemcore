@@ -17,8 +17,8 @@ const shmemc_transport_description_t shmemc_fpga_description = {
   .memory_support     = SHMEMC_MEMORY_CAN_REGISTER,            /* the board DMAs pinned host memory                */
   .memory_alignment   = 4096,
   .max_inline_bytes   = 128,                                   /* what fits in a descriptor next to its header     */
-  .key_bytes         = 24,                                    /* base address + length + the board's own key      */
-  .atomic_ops_64      = SHMEMC_ATOMIC_OPS_COMPARE_SWAP,        /* everything else derives from compare-and-swap    */
+  .key_bytes         = 16,                                    /* translation entry (the region) + the job's key   */
+  .atomic_ops_64      = SHMEMC_ATOMIC_OPS_COMPARE_SWAP,        /* 64-bit: the rest by CAS loops; 32-bit: gated     */
 };
 
 /* ---- required: set-up -------------------------------------------------------------------------------------- */
@@ -37,11 +37,12 @@ static shmemc_result_t fpga_peer_connect(shmemc_interface_t interface_handle, sh
 }
 
 /* ---- required because memory_support is not NONE -------------------------------------------------------- */
-static shmemc_result_t fpga_memory_register(shmemc_interface_t interface_handle, size_t bytes, void **address,
-                                            shmemc_memory_t *memory_out, shmemc_key_t *key_out) {
-  /* Pin the pages and program the board's translation entry. memory_out = the entry (so later puts can DMA from
-     this memory directly); key_out = base address + length + board key, for peers. */
-  UNUSED(interface_handle); UNUSED(bytes); UNUSED(address); UNUSED(memory_out); UNUSED(key_out);
+static shmemc_result_t fpga_memory_register(shmemc_interface_t interface_handle, uint32_t region, size_t bytes,
+                                            void **address, shmemc_memory_t *memory_out, shmemc_key_t *key_out) {
+  /* Pin the pages and program translation entry number `region` with this PE's base and length. memory_out = the
+     entry (so later puts can DMA from this memory directly); key_out = the entry number + the job's key, which
+     are the same on every board, so shmemlight keeps one copy for all peers. The board adds the offset. */
+  UNUSED(interface_handle); UNUSED(region); UNUSED(bytes); UNUSED(address); UNUSED(memory_out); UNUSED(key_out);
   return SHMEMC_OK;
 }
 

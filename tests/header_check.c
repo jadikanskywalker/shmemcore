@@ -10,9 +10,7 @@
 
 /* Every enum starts at zero, and zero is the conservative default. */
 CHECK(SHMEMC_OK == 0, "result");
-CHECK(SHMEMC_ADDRESS_SAME_FOR_ALL == 0, "address scope 0 is same for all");
 CHECK(SHMEMC_ORDER_NONE == 0, "order 0 is none");
-CHECK(SHMEMC_PROGRESS_HARDWARE == 0, "progress 0 is hardware");
 CHECK(sizeof(shmemc_memory_t) == sizeof(void *), "memory handle is a pointer, NULL means unregistered");
 
 /* Order has three values in increasing strength. */

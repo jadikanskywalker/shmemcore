@@ -24,7 +24,7 @@
 extern "C" {
 #endif
 
-#define SHMEMC_ABI_VERSION 1
+#define SHMEMC_ABI_VERSION 2
 
 /* ---- Results ------------------------------------------------------------------------------- */
 typedef enum {
@@ -99,11 +99,8 @@ typedef uint32_t shmemc_memory_support_t;
                                              need registering; any CPU address is a valid local
                                              buffer with a NULL handle (e.g. XPMEM, implicit ODP) */
 
-/* 2. Addressing. */
-typedef enum {
-  SHMEMC_ADDRESS_SAME_FOR_ALL = 0,  /* one address for every peer; open returns it */
-  SHMEMC_ADDRESS_PER_PEER           /* one address per peer (connected transports); peer_address */
-} shmemc_address_scope_t;
+/* 2. Addressing is answered by the operations table: one address for every peer, from open,
+   unless the transport has peer_address (one address per peer, for connected transports). */
 
 /* 3. Delivery order of puts and atomics issued on one interface. "In order" means visibility in
    target memory: every byte of an earlier put or atomic is visible at the target before any byte
@@ -115,11 +112,8 @@ typedef enum {
   SHMEMC_ORDER_GLOBAL     /* visible in issue order at all peers; every missing fence is a no-op */
 } shmemc_order_t;
 
-/* 4. Progress. */
-typedef enum {
-  SHMEMC_PROGRESS_HARDWARE = 0,  /* transport advances operations; nobody needs to call anything */
-  SHMEMC_PROGRESS_CALLER         /* somebody must call progress to advance operations */
-} shmemc_progress_t;
+/* 4. Progress is answered by the operations table: the transport advances its own operations,
+   unless it has progress, which shmemlight then calls regularly, inside every wait included. */
 
 typedef struct {
   uint32_t    abi_version;          /* SHMEMC_ABI_VERSION */
@@ -134,10 +128,8 @@ typedef struct {
 
   /* addressing */
   size_t address_bytes;             /* size of shmemc_address_t; REQUIRED */
-  shmemc_address_scope_t address_scope;    /* zero: SAME_FOR_ALL */
 
   shmemc_order_t    order;          /* zero: NONE */
-  shmemc_progress_t progress;       /* zero: HARDWARE */
 
   /* Most puts, gets and atomics outstanding on one interface between flushes (zero = no limit).
      shmemlight flushes before it would issue one more, so a transport with a fixed queue never
@@ -148,8 +140,10 @@ typedef struct {
      A width is listed only if its atomics touch exactly width_bytes at the target (native, or
      masked). A 32-bit operation done as a 64-bit compare-and-swap on the containing word is not
      atomic against plain stores to the neighbouring bytes, so it is never listed or derived. */
-  shmemc_atomic_op_set_t atomic_ops_32;    /* native operations; zero = none; */
-  shmemc_atomic_op_set_t atomic_ops_64;    /* COMPARE_SWAP is the minimum when any is offered */
+  /* A width listed at all includes COMPARE_SWAP, SWAP or ADD: one step that reads and writes, from
+     which shmemlight builds the lock of its gated fallback (DESIGN.md 5.5). */
+  shmemc_atomic_op_set_t atomic_ops_32;    /* native operations; zero = none */
+  shmemc_atomic_op_set_t atomic_ops_64;    /* native operations; zero = none */
 } shmemc_transport_description_t;
 /* Every field not marked REQUIRED defaults to zero. */
 
@@ -203,13 +197,12 @@ typedef struct shmemc_operations {
 
   /* ---- Required when the description indicates so ---- */
 
-  /* address_scope PER_PEER: make the address this PE gives to one peer. */
-  shmemc_result_t (*peer_address)(shmemc_interface_t, shmemc_peer_t peer,
-                                  shmemc_address_t *address_out);
-
-  /* memory_support not NONE: register or allocate memory; return its handle and key. */
-  shmemc_result_t (*memory_register)(shmemc_interface_t, size_t bytes, void **address,
-                                     shmemc_memory_t *memory_out, shmemc_key_t *key_out);
+  /* memory_support not NONE: register or allocate memory; return its handle and key. region is
+     shmemlight's number for it, the same at every PE: a key built from it, and from nothing that
+     differs between PEs, is the same bytes everywhere, and shmemlight then stores it once. */
+  shmemc_result_t (*memory_register)(shmemc_interface_t, uint32_t region, size_t bytes,
+                                     void **address, shmemc_memory_t *memory_out,
+                                     shmemc_key_t *key_out);
 
   /* An atomic_ops set not NONE: start an atomic; it completes at a flush. */
   void (*atomic_nbi)(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key,
@@ -217,10 +210,16 @@ typedef struct shmemc_operations {
                      uint64_t operand, uint64_t compare, void *result,
                      shmemc_memory_t result_memory);
 
-  /* progress CALLER: do pending work. */
-  void (*progress)(shmemc_interface_t);
-
   /* ---- Optional: NULL means the specified default (API.md, DESIGN.md 5) ---- */
+
+  /* Present: addresses are per peer, and this makes the one this PE gives to `peer`; open's
+     my_address is then unused. NULL: open returns one address for every peer. */
+  shmemc_result_t (*peer_address)(shmemc_interface_t, shmemc_peer_t peer,
+                                  shmemc_address_t *address_out);
+
+  /* Present: operations advance only inside calls, and shmemlight calls this regularly, inside
+     every wait included. NULL: the transport advances its own operations. */
+  void (*progress)(shmemc_interface_t);
 
   /* Release everything this interface holds. */
   void (*close)(shmemc_interface_t);
@@ -258,9 +257,6 @@ static inline int shmemc_transport_is_complete(const shmemc_transport_descriptio
   if (operations->open == NULL || operations->peer_connect == NULL) return 0;
   if (operations->put_nbi == NULL || operations->get_nbi == NULL) return 0;
   if (operations->flush_global == NULL && operations->flush_peer == NULL) return 0;
-  if (description->address_scope == SHMEMC_ADDRESS_PER_PEER && operations->peer_address == NULL) {
-    return 0;
-  }
   if (description->memory_support != SHMEMC_MEMORY_NONE &&
       (operations->memory_register == NULL || description->key_bytes == 0)) {
     return 0;
@@ -270,14 +266,15 @@ static inline int shmemc_transport_is_complete(const shmemc_transport_descriptio
        (SHMEMC_MEMORY_CAN_REGISTER | SHMEMC_MEMORY_CAN_ALLOCATE)) == 0) {
     return 0;   /* LOCAL_ANY alone says nothing: with no registration every buffer is local-any */
   }
-  if (description->progress == SHMEMC_PROGRESS_CALLER && operations->progress == NULL) return 0;
   if (description->atomic_ops_32 != SHMEMC_ATOMIC_OPS_NONE ||
       description->atomic_ops_64 != SHMEMC_ATOMIC_OPS_NONE) {
     if (operations->atomic_nbi == NULL) return 0;
+    const shmemc_atomic_op_set_t read_write =
+        SHMEMC_ATOMIC_OPS_COMPARE_SWAP | SHMEMC_ATOMIC_OPS_SWAP | SHMEMC_ATOMIC_OPS_ADD;
     if (description->atomic_ops_32 != SHMEMC_ATOMIC_OPS_NONE &&
-        (description->atomic_ops_32 & SHMEMC_ATOMIC_OPS_COMPARE_SWAP) == 0) return 0;
+        (description->atomic_ops_32 & read_write) == 0) return 0;
     if (description->atomic_ops_64 != SHMEMC_ATOMIC_OPS_NONE &&
-        (description->atomic_ops_64 & SHMEMC_ATOMIC_OPS_COMPARE_SWAP) == 0) return 0;
+        (description->atomic_ops_64 & read_write) == 0) return 0;
   }
   return 1;
 }

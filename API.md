@@ -15,7 +15,7 @@ Every card has the same parts, and omits a part that would be empty.
 | Function | Required | What it does |
 |---|---|---|
 | [`open`](#open) | always | open the device; make the interface |
-| [`peer_address`](#peer_address) | when `address_scope` is `PER_PEER` | make the address this PE gives one peer |
+| [`peer_address`](#peer_address) | optional: present means per-peer addresses | make the address this PE gives one peer |
 | [`peer_connect`](#peer_connect) | always | record how to reach a peer |
 | [`memory_register`](#memory_register) | when `memory_support` is not `NONE` | register or allocate memory; return its handle and key |
 | [`key_prepare`](#key_prepare) | optional | make a peer's key usable |
@@ -24,7 +24,7 @@ Every card has the same parts, and omits a part that would be empty.
 | [`atomic_nbi`](#atomic_nbi) | when `atomic_ops_32` or `atomic_ops_64` is not `NONE` | start an atomic |
 | [`flush_global`](#flush_global), [`flush_peer`](#flush_peer) | at least one | complete earlier operations |
 | [`fence_global`](#fence_global), [`fence_peer`](#fence_peer) | optional | order earlier operations before later ones |
-| [`progress`](#progress) | when `progress` is `CALLER` | do pending work |
+| [`progress`](#progress) | optional: present means caller-driven progress | do pending work |
 | [`load`](#load) | optional | read a word this transport's atomics may write, coherently with them |
 | [`key_release`](#key_release) | optional | undo `key_prepare` |
 | [`memory_release`](#memory_release) | optional | undo `memory_register` |
@@ -33,7 +33,7 @@ Every card has the same parts, and omits a part that would be empty.
 ## Lifecycle
 ```
 open
-  -> peer_address for every peer              (only when address_scope is PER_PEER)
+  -> peer_address for every peer              (only when the transport has peer_address)
   -> peer_connect for every peer (including this PE if the transport lists atomics)
   -> memory_register for each region; key_prepare for each key received
   -> barrier
@@ -60,7 +60,7 @@ shmemc_result_t open(const shmemc_open_options_t *options, shmemc_interface_t *i
 ```
 **The transport must**
 - Open the device, driver or socket, and make the interface, valid until `close`. Local only.
-- With `SAME_FOR_ALL`, write into `my_address` the address every peer uses to reach this PE. With `PER_PEER`, ignore `my_address`: the addresses come from `peer_address`.
+- Without `peer_address`, write into `my_address` the address every peer uses to reach this PE. With it, ignore `my_address`: the addresses come from `peer_address`.
 - Allow `open` to be called again in the same process with a different `my_peer`, each call making an independent interface. A transport that cannot returns `ERR_NO_RESOURCES`.
 
 **Returns**
@@ -77,7 +77,7 @@ After an error the outputs are unspecified.
 - `open` sends nothing and does not wait for a peer.
 
 ### `peer_address`
-*Required when `address_scope` is `PER_PEER`; never called otherwise.* Make the address this PE gives to one peer, so that peer can reach it.
+*Optional; its presence means addresses are per peer (connected transports).* Make the address this PE gives to one peer, so that peer can reach it.
 ```c
 shmemc_result_t peer_address(shmemc_interface_t, shmemc_peer_t peer, shmemc_address_t *address_out);
 ```
@@ -103,7 +103,7 @@ shmemc_result_t peer_address(shmemc_interface_t, shmemc_peer_t peer, shmemc_addr
 shmemc_result_t peer_connect(shmemc_interface_t, shmemc_peer_t peer, const shmemc_address_t *address);
 ```
 **The caller must**
-- Pass the address that peer made for this PE: its address from `open` (`SAME_FOR_ALL`), or its `peer_address` result for this PE (`PER_PEER`).
+- Pass the address that peer made for this PE: its address from `open`, or, on a transport with `peer_address`, that function's result for this PE.
 - Call it once per peer, for this PE's own number (with this PE's own address) only if the transport lists atomics.
 - Issue no operation to the peer before shmemlight's barrier.
 
@@ -122,10 +122,11 @@ shmemc_result_t peer_connect(shmemc_interface_t, shmemc_peer_t peer, const shmem
 ### `memory_register`
 *Required when `memory_support` is not `NONE`.* Register memory the caller has, or allocate memory, and return its handle and key.
 ```c
-shmemc_result_t memory_register(shmemc_interface_t, size_t bytes, void **address,
+shmemc_result_t memory_register(shmemc_interface_t, uint32_t region, size_t bytes, void **address,
                                 shmemc_memory_t *memory_out, shmemc_key_t *key_out);
 ```
 **The caller must**
+- Pass as `region` its number for this region: the same at every PE for the same symmetric region, and never the number of another live region on this interface.
 - Pass `bytes >= 1`.
 - To register, pass `*address` pointing to valid CPU memory, aligned to `memory_alignment`, that overlaps no live registration on this interface.
 - To allocate, pass `*address` NULL. This needs `CAN_ALLOCATE`; with both abilities, NULL means allocate.
@@ -133,6 +134,7 @@ shmemc_result_t memory_register(shmemc_interface_t, size_t bytes, void **address
 **The transport must**
 - Make the memory usable as a local buffer (the handle) and as a remote target (the key). Local only, though pinning pages may take time.
 - Describe exactly `bytes` bytes in the key, with offset 0 at `*address`.
+- Build the key from `region` and from what is the same at every PE (a job key, a protection domain chosen at `open`) where the network lets the caller choose keys and address by offset. Such a key is the same bytes at every PE, and shmemlight then keeps one copy for all peers (DESIGN.md 5.2). A network that assigns keys itself ignores `region`.
 - When allocating, return the memory in `*address` with unspecified contents (not zeroed).
 - Return a non-NULL `*memory_out` and fill `key_out`. All three stay valid until `memory_release` or `close` (clause 14).
 - Accept any number of calls, each region independent.
@@ -149,6 +151,7 @@ Nothing is registered after an error.
 - Allocation returns an aligned address and a key that works.
 - Two regions are independent.
 - `key_out` holds exactly `key_bytes` meaningful bytes; the rest of a larger buffer is untouched.
+- Where the key is built from `region`, every PE returns the same bytes, and one stored copy works toward every peer.
 - At the registration limit the call returns `ERR_NO_RESOURCES`; after a release it succeeds.
 
 ### `key_prepare`
@@ -171,6 +174,8 @@ shmemc_result_t key_prepare(shmemc_interface_t, shmemc_peer_t peer, shmemc_key_t
 After an error nothing is kept, and the key is not used with this transport.
 
 **If absent**: the key is used exactly as received.
+
+A transport with `key_prepare` has per-peer keys: shmemlight keeps a prepared copy per (peer, key), even when the bytes are the same at every PE. A transport that wants symmetric keys needs none.
 
 **Tests**
 - A prepared key then works for put, get and atomics.
@@ -244,7 +249,7 @@ void atomic_nbi(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key,
                 void *result, shmemc_memory_t result_memory);
 ```
 **The caller must**
-- Pass `width_bytes` 4 or 8 and an `op` in that width's set. shmemlight derives every other operation of that width from compare-and-swap of the same width, never from a wider one; a width with no listed operations has no atomics through this transport.
+- Pass `width_bytes` 4 or 8 and an `op` in that width's set. shmemlight derives other operations of a width from listed ones of the same width (a compare-and-swap loop; fetch as add 0), never from a wider one. A width that cannot offer every operation that way is, by the user's choice (`SHMEMLIGHT_ATOMICS`), either partial (the rest are unavailable) or gated: shmemlight does all its atomics as lock, get, compute, put of exactly that width, flush, release, using a listed atomic for the lock (DESIGN.md 5.5). The transport sees only puts, gets and lock atomics.
 - Pass a target (`base + offset`) that is naturally aligned to `width_bytes` and inside the key's memory.
 - Pass a non-NULL `result` for `FETCH`. Any other operation may pass NULL.
 - Pass a `result` that is writable for `width_bytes` and obeys the local-buffer rule (on a transport that registers it has a handle, unless the transport lists `LOCAL_ANY`), and not read it until a flush covering `peer` is complete.
@@ -263,7 +268,7 @@ void atomic_nbi(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key,
 - Each listed operation and width against a sequential model, with and without a result.
 - `COMPARE_SWAP` succeeds and fails as specified.
 - Many PEs each adding 1 a large number of times give the exact sum.
-- A compare-and-swap lock gives mutual exclusion.
+- A lock from each listed lock-capable operation (compare-and-swap, swap, fetch-add) gives mutual exclusion.
 - The result is not read before the flush.
 - An aligned atomic load at the target never sees a torn value.
 - A local store before an atomic set is visible to a peer that sees the set (clause 13).
@@ -284,7 +289,7 @@ It returns one of three statuses:
 | `CALL_AGAIN` | not complete yet; the callback is not kept | calls flush again, and repeats |
 
 **The caller must**
-- Pass a callback (or NULL) that only sets a flag and never calls into the transport. It may run on any thread, even before flush returns, and inside `progress` when `progress` is `CALLER`.
+- Pass a callback (or NULL) that only sets a flag and never calls into the transport. It may run on any thread, even before flush returns, and inside `progress` on a transport that has it.
 - Keep a non-NULL callback callable until it has run.
 
 **The transport must**
@@ -356,7 +361,7 @@ void fence_peer(shmemc_interface_t, shmemc_peer_t peer);
 - Those of `fence_global`, for one peer. The forbidden outcome is checked only for the fenced peer.
 
 ### `progress`
-*Required when `progress` is `CALLER`; never called otherwise.* Do pending work.
+*Optional; its presence means operations advance only inside calls, and shmemlight calls it regularly.* Do pending work.
 ```c
 void progress(shmemc_interface_t);
 ```
@@ -467,3 +472,6 @@ Each was a gap in DESIGN.md and the header. They are decisions for review, not f
 14. `max_outstanding_operations` (zero = no limit) counts puts, gets and atomics on an interface until a flush covering them completes; shmemlight flushes before exceeding it.
 15. A 32-bit atomic is never done as a 64-bit compare-and-swap on the containing word: it is not atomic against plain stores to the neighbouring bytes. `atomic_ops_32` lists only native or masked operations.
 16. "Visible at the target" means visible to the target CPU's loads. Puts have no exception. An atomic result may instead be visible through the transport's optional `load`, which shmemlight then uses for every read of a word on a heap whose atomics go through that transport; it is an acquire. Chosen over a description flag, whose zero would have changed every existing transport and whose fallback, polling through a fetch derived from compare-and-swap, writes the word.
+17. The atomic floor is "a listed width includes compare-and-swap, swap or add", not compare-and-swap: a fetch-add-only network (Ultra Ethernet's AI Full profile) is a target. What a width cannot do natively or derive at the same width is gated: every atomic of that width, through a per-PE lock built from a listed atomic, with exact-width get and put. Correct and slow (four round trips or more, serialized per target); chosen over leaving 32-bit atomics absent, which failed the 1.4 `int` atomics on 64-bit-only networks. The transport only declares what is native; the user chooses at job start between `complete` (default: everything works, gated where needed) and `native` (full speed, missing operations a named fatal), so neither speed nor completeness is decided for them, and the bench measures both.
+18. Symmetric keys are a rule, not an option. `memory_register` is told the region's number, the same at every PE; a transport that builds its key from it gets the same bytes everywhere, and shmemlight, finding that with one check, stores one key per region instead of one per peer. Chosen over a description field (a key scope), which would be a second thing to get right and could be declared wrongly: equality is checked, so it cannot be. Offset addressing (key + offset) was already the contract, which is what makes such keys possible.
+19. Behaviour is declared by which optional functions exist, values and promises (`order`, `memory_support`, the atomic sets) by description fields; no field restates whether a function exists. A transport has per-peer addresses if it has `peer_address`, and needs caller-driven progress if it has `progress`. Chosen over the `address_scope` and `progress` enums, each of which only restated whether a function was present and could disagree with the table. ABI version 2.
