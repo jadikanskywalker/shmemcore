@@ -25,6 +25,7 @@ Every card has the same parts, and omits a part that would be empty.
 | [`flush_global`](#flush_global), [`flush_peer`](#flush_peer) | at least one | complete earlier operations |
 | [`fence_global`](#fence_global), [`fence_peer`](#fence_peer) | optional | order earlier operations before later ones |
 | [`progress`](#progress) | when `progress` is `CALLER` | do pending work |
+| [`load`](#load) | optional | read a word this transport's atomics may write, coherently with them |
 | [`key_release`](#key_release) | optional | undo `key_prepare` |
 | [`memory_release`](#memory_release) | optional | undo `memory_register` |
 | [`close`](#close) | optional | release everything the interface holds |
@@ -46,7 +47,7 @@ open
 - **Buffers.** An address parameter points to `address_bytes` bytes and a key parameter to `key_bytes` bytes (a `shmemc_default_key_t` when there is no `memory_register`), 8-byte aligned. Local buffers follow the local-buffer rule (DESIGN.md 5.6).
 - **Local only.** A function marked local only exchanges nothing with other PEs and waits for none.
 - **Threads.** Calls on one interface are serialized (clause 10): one at a time, from any thread, each ordered after the one before. A transport must not depend on which thread calls. Calls on different interfaces may overlap.
-- **No error returns on the hot path.** Data calls, fences, flushes and `progress` never ask the caller to retry. A transport that is out of queue space makes progress internally until it has room. An unrecoverable error goes to `on_fatal_error`, a function passed to `open`. It ends the job (as `shmem_global_exit` does), so a transport needs no recovery path after calling it.
+- **No error returns on the hot path.** Data calls, fences, flushes and `progress` never ask the caller to retry. A transport with a fixed queue declares `max_outstanding_operations`, and shmemlight flushes before exceeding it, so the transport never waits for room. A transport that declares no limit (zero) and still runs out makes progress internally until it has room. An unrecoverable error goes to `on_fatal_error`, a function passed to `open`. It ends the job (as `shmem_global_exit` does), so a transport needs no recovery path after calling it.
 - **Control functions** return a result. On any error they have left nothing for the caller to undo.
 
 # Setup
@@ -187,16 +188,17 @@ void put_nbi(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key, ui
 ```
 **The caller must**
 - Pass `1 <= bytes <= max_transfer_bytes`, with `offset + bytes` inside the memory the key describes (clause 11).
-- Pass a source that obeys the local-buffer rule (DESIGN.md 5.6): a handle covering the whole source; or a NULL handle and at most `max_inline_bytes`; or `memory_support` `NONE`.
+- Pass a source that obeys the local-buffer rule (DESIGN.md 5.6): a handle covering the whole source; or a NULL handle and at most `max_inline_bytes`; or a NULL handle and any size with `LOCAL_ANY`; or `memory_support` `NONE`.
 - Never name this PE as `peer`. shmemlight copies those.
-- Not write the source until a flush covering `peer` is complete. A source passed with a NULL handle is the exception: it was read during the call and is reusable at once.
+- Not exceed `max_outstanding_operations` operations outstanding on the interface (when it is not zero); every put, get and atomic counts until a flush covering it is complete.
+- Not write the source until a flush covering `peer` is complete. A source of at most `max_inline_bytes` passed with a NULL handle on a registering transport is the exception: it was read during the call and is reusable at once.
 
 **The transport must**
 - Return without waiting.
-- Make the bytes deliverable to (key, `offset`) on `peer`, complete remotely at a flush covering `peer` (clause 4).
+- Make the bytes deliverable to (key, `offset`) on `peer`, complete remotely at a flush covering `peer` (clause 4): visible then to the target CPU's ordinary loads. A put has no `load` escape; the application reads delivered data with plain loads.
 - Make earlier caller accesses visible to the read of the source (clause 12).
-- Read a NULL-handle source during the call.
-- Order delivery against other operations to the same peer only as the description's `order` promises, plus any fence (clauses 2, 3).
+- Read a NULL-handle source of at most `max_inline_bytes` during the call, when `memory_support` is not `NONE`.
+- Order delivery against other operations to the same peer only as the description's `order` promises, plus any fence (clauses 2, 3). Order means visibility in target memory, not completion order.
 - Not tear an aligned put of 1, 2, 4 or 8 bytes against an atomic load of that width at the target (clause 6).
 - Not treat a put as a release: it does not synchronize (clause 13).
 
@@ -204,7 +206,10 @@ void put_nbi(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key, ui
 - Message-passing litmus (data, flag) with the allowed outcomes enumerated; then the same with a fence and with a flush, global and peer-scoped.
 - Data is complete at the target after a flush.
 - Sizes 1, 2, 4, 8, an odd size and `max_transfer_bytes`; the last byte of the region.
-- A NULL-handle source overwritten right after the call still arrives intact.
+- A NULL-handle source of at most `max_inline_bytes` overwritten right after the call still arrives intact.
+- With `LOCAL_ANY`: a put from a stack buffer and a get into a `malloc` buffer, both unregistered, work.
+- With `max_outstanding_operations` set: exactly that many operations in flight, then a flush, never stall inside a data call.
+- After a flush completes, a chaos transport that replays or delays duplicates of covered operations is detected: a later local write to the target is never overwritten.
 - A registered source overwritten after the flush completes is not corrupted.
 - An aligned whole-value put is never seen torn.
 
@@ -216,7 +221,7 @@ void get_nbi(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key, ui
 ```
 **The caller must**
 - Meet the `bytes`, `offset` and `peer` requirements of `put_nbi`.
-- Pass a writable destination that has a memory handle on a transport that registers: a get has no inline form.
+- Pass a writable destination that has a memory handle on a transport that registers, unless it lists `LOCAL_ANY`: a get has no inline form.
 - Neither read nor write the destination until a flush covering `peer` is complete.
 
 **The transport must**
@@ -239,16 +244,17 @@ void atomic_nbi(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key,
                 void *result, shmemc_memory_t result_memory);
 ```
 **The caller must**
-- Pass `width_bytes` 4 or 8 and an `op` in that width's set. shmemlight derives every other operation from compare-and-swap.
+- Pass `width_bytes` 4 or 8 and an `op` in that width's set. shmemlight derives every other operation of that width from compare-and-swap of the same width, never from a wider one; a width with no listed operations has no atomics through this transport.
 - Pass a target (`base + offset`) that is naturally aligned to `width_bytes` and inside the key's memory.
 - Pass a non-NULL `result` for `FETCH`. Any other operation may pass NULL.
-- Pass a `result` that is writable for `width_bytes` and obeys the local-buffer rule (on a transport that registers it always has a handle), and not read it until a flush covering `peer` is complete.
+- Pass a `result` that is writable for `width_bytes` and obeys the local-buffer rule (on a transport that registers it has a handle, unless the transport lists `LOCAL_ANY`), and not read it until a flush covering `peer` is complete.
 
 **The transport must**
-- Do the operation of `shmemc_atomic_op_t` as one indivisible read-modify-write on the target. `operand` and `compare` hold the value in their low `width_bytes * 8` bits, as an unsigned integer in host byte order, and the rest is ignored. Arithmetic wraps.
+- Do the operation of `shmemc_atomic_op_t` as one indivisible read-modify-write on the target, touching exactly `width_bytes` bytes: a native or masked atomic of that width, never a wider compare-and-swap on the containing word. `operand` and `compare` hold the value in their low `width_bytes * 8` bits, as an unsigned integer in host byte order, and the rest is ignored. Arithmetic wraps.
 - Write the old value of the target to a non-NULL `result`, for every operation. A listed operation therefore supports both its fetching and non-fetching forms; a network with only one form does not list it.
 - Accept `peer` being this PE itself. Such an atomic goes through the transport like any other, so it stays atomic against remote atomics.
 - Be atomic against every other atomic of the same width on the location through this transport, and not tear against aligned atomic loads at the target (clause 7).
+- Make the result at the target visible to the target CPU's aligned atomic loads once a flush covering it is complete, or provide `load` (clause 15).
 - Order the atomic after every caller memory access that happens before the call (clause 13).
 - Order it against other operations to the same peer only by a fence or the description's `order` (clauses 2, 3).
 - Return without waiting. The write at the target is remotely complete, and `result` is written, once a flush covering `peer` is complete.
@@ -285,6 +291,7 @@ It returns one of three statuses:
 - Cover every operation issued on this interface, to every peer, before the call. A later call covers at least what an earlier one did.
 - Make progress on every call, and return `DONE` when nothing is outstanding.
 - Once `DONE` is returned or the callback has run: have every covered operation remotely complete, every get and atomic result written (clauses 4, 5), and the call have been a full ordering point for the caller's own memory accesses.
+- From then on, have no covered operation take any further effect at the target or on its local buffers: no late duplicate, retransmission or replay (clause 4). A network that retransmits must discard stale copies before it reports completion.
 - Run the callback exactly once, after that completion, so a flag the callback sets synchronizes with the completed data.
 - Allow several callbacks outstanding at once. A transport that cannot track one returns `CALL_AGAIN`.
 
@@ -366,6 +373,28 @@ void progress(shmemc_interface_t);
 - A PE that never calls `progress` is the only PE that stalls.
 - Calling it with nothing pending returns promptly.
 
+### `load`
+*Optional.* Read a word of this PE's own memory that this transport's atomics may write, coherently with them. For a transport whose atomic results are not visible to the CPU's aligned atomic loads: an atomic unit that caches values in the device, or an atomic path the CPU does not snoop.
+```c
+uint64_t load(shmemc_interface_t, shmemc_memory_t memory, const void *address, uint32_t width_bytes);
+```
+**The caller must**
+- Pass an `address` in this PE's own memory, naturally aligned to `width_bytes`, which is 1, 2, 4 or 8, with the handle of the registered region that contains it (NULL when `memory_support` is `NONE`).
+- Use it for every read shmemlight makes of a word on a heap whose atomics go through this transport (duty 3): `wait_until`, `test`, and the wait loop of a lock. shmemlight never reads such a word with a CPU load.
+
+**The transport must**
+- Return the word's current value, zero-extended: every completed write to it, by this transport's atomics, by puts through any transport, or by the CPU, as the target's memory holds it once the transport's own cached state is taken into account. Local only: never wait for the network.
+- Act as an acquire (clause 15): once it returns a value written by an operation, the caller's later memory accesses observe every write that was ordered before that operation by a fence, a flush or the description's `order`.
+- Not tear the value.
+
+**If absent**: shmemlight reads with an aligned CPU atomic load with acquire ordering (`shmemc_load` in `include/shmemcore_derive.h`), which clauses 4 and 7 make correct.
+
+**Tests**
+- A word set by a remote atomic is seen by `load` after the issuer's flush completes, and a `wait_until` on it wakes.
+- Message-passing litmus: put data, fence, atomic set of a flag; a target that sees the flag through `load` sees the data with plain loads.
+- Each width returns the value a plain store left, zero-extended.
+- `load` returns promptly with nothing pending and does not depend on `progress` being called.
+
 # Teardown
 
 ### `key_release`
@@ -432,3 +461,9 @@ Each was a gap in DESIGN.md and the header. They are decisions for review, not f
 8. `key_release` is called only for keys that `key_prepare` accepted; `key_prepare` may be given a `shmemc_default_key_t` when there is no `memory_register`.
 9. `close` requires no outstanding operations; it does not flush.
 10. A flush callback's invocation happens after the completion it reports, so a flag set by the callback and read by shmemlight synchronizes with the completed data.
+11. `LOCAL_ANY` lets a registering transport take any CPU address as a local buffer with a NULL handle. Such a buffer stays in use until the flush; only a put source of at most `max_inline_bytes` is read during the call.
+12. `order` means visibility in target memory, the promise a fence makes; in-order completion with out-of-order placement is `NONE`.
+13. A completed flush is final: no operation it covers has any later effect.
+14. `max_outstanding_operations` (zero = no limit) counts puts, gets and atomics on an interface until a flush covering them completes; shmemlight flushes before exceeding it.
+15. A 32-bit atomic is never done as a 64-bit compare-and-swap on the containing word: it is not atomic against plain stores to the neighbouring bytes. `atomic_ops_32` lists only native or masked operations.
+16. "Visible at the target" means visible to the target CPU's loads. Puts have no exception. An atomic result may instead be visible through the transport's optional `load`, which shmemlight then uses for every read of a word on a heap whose atomics go through that transport; it is an acquire. Chosen over a description flag, whose zero would have changed every existing transport and whose fallback, polling through a fetch derived from compare-and-swap, writes the word.

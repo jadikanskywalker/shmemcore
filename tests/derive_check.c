@@ -399,7 +399,31 @@ static void test_dispatch(void) {
                                                                           EXPECT_TRACE("FP1;");
 }
 
+/* Without a native load, shmemc_load is a CPU load of each width; with one, it is the
+   transport's. */
+static uint64_t fake_load(shmemc_interface_t interface_handle, shmemc_memory_t memory,
+                          const void *address, uint32_t width_bytes) {
+  (void) interface_handle; (void) memory; (void) address;
+  return 1000u + width_bytes;
+}
+
+static void test_load(void) {
+  shmemc_operations_t ops;
+  uint64_t word64 = 0x1122334455667788u;
+  uint32_t word32 = 0xA1B2C3D4u;
+  uint16_t word16 = 0xBEEFu;
+  uint8_t word8 = 0x5Au;
+  memset(&ops, 0, sizeof ops);
+  EXPECT(shmemc_load(&ops, NULL, NULL, &word64, 8) == 0x1122334455667788u);
+  EXPECT(shmemc_load(&ops, NULL, NULL, &word32, 4) == 0xA1B2C3D4u);
+  EXPECT(shmemc_load(&ops, NULL, NULL, &word16, 2) == 0xBEEFu);
+  EXPECT(shmemc_load(&ops, NULL, NULL, &word8, 1) == 0x5Au);
+  ops.load = fake_load;
+  EXPECT(shmemc_load(&ops, NULL, NULL, &word64, 8) == 1008u);
+}
+
 int main(void) {
+  test_load();
   test_active_peers();
   test_tables_are_complete();
   test_global_only();

@@ -87,6 +87,16 @@ int main(void) {
   o.memory_register = stub_memory_register;                               EXPECT(shmemc_transport_is_complete(&d, &o));
   d.memory_support = SHMEMC_MEMORY_CAN_ALLOCATE;                          EXPECT(shmemc_transport_is_complete(&d, &o));
   d.key_bytes = 0;                                                        EXPECT(!shmemc_transport_is_complete(&d, &o));
+  d.key_bytes = 16;
+
+  /* LOCAL_ANY is valid only beside an ability to register or allocate. */
+  d.memory_support = SHMEMC_MEMORY_CAN_REGISTER | SHMEMC_MEMORY_LOCAL_ANY; EXPECT(shmemc_transport_is_complete(&d, &o));
+  d.memory_support = SHMEMC_MEMORY_LOCAL_ANY;                             EXPECT(!shmemc_transport_is_complete(&d, &o));
+
+  /* An outstanding-operation limit needs no function. */
+  memcpy(&d, &shmemc_fpga_description, sizeof d);
+  memcpy(&o, &shmemc_fpga_operations, sizeof o);
+  d.max_outstanding_operations = 256;                                     EXPECT(shmemc_transport_is_complete(&d, &o));
 
   /* Caller-driven progress needs the progress function. */
   memcpy(&d, &shmemc_cma_description, sizeof d);

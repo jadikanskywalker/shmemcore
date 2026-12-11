@@ -9,7 +9,7 @@ Sources and limits: the OpenSHMEM 2.0 realm / worker / executor and `_ap` `_lc` 
 - New behaviors are new optional functions appended to `shmemc_operations_t`; NULL means a stated default.
 - New per-operation behavior is a new optional function (a variant of a data call with the extra argument); the minimal calls never change.
 - **Stations** (section 4) are not in the minimal layer: every minimal call acts on the interface, which is the one default station. More stations are an extension: functions to create and release them, and either a variant of each data call that takes a station (as OpenSHMEM duplicates its routines with a context argument) or a station parameter on every call. That choice is open (section 11).
-- Contract additions are **extension clauses**, numbered separately from DESIGN.md's clauses 1-14, and each states which minimal clause it refines.
+- Contract additions are **extension clauses**, numbered separately from DESIGN.md's clauses 1-15, and each states which minimal clause it refines.
 
 ## 2. The extensions at a glance
 | Extension | What it adds | Attach point | Default when absent |
@@ -35,7 +35,7 @@ A **memory kind** says what memory is: `KIND_HOST` (ordinary CPU memory) or `KIN
 
 ## 4. Execution lanes and stations
 - **Lane** (how an operation executes): `LANE_IMMEDIATE` (the calling CPU thread runs it now), `LANE_STREAM` (queued on a GPU stream, runs in stream order), `LANE_DEVICE` (issued by a GPU kernel). `lanes_by_kind` lists the lanes a transport supports per local kind; GPU runtime (CUDA / HIP / SYCL) is part of the executor.
-- **Station** = ordering and completion scope for one executor on one interface (the queue-pair analogue). The minimal layer has none: its interface is the default station, and every minimal call acts on it. `station_create(interface, options, &station)` makes another and `station_destroy` releases one; creation fails with a station-limit error at `max_stations` for that lane, and a transport **never multiplexes silently**. How a station reaches a data call is open (section 11). `max_outstanding_ops` bounds in-flight operations per lane; `threading` says whether calls may be concurrent on one station (serialized, the minimal rule, or concurrent).
+- **Station** = ordering and completion scope for one executor on one interface (the queue-pair analogue). The minimal layer has none: its interface is the default station, and every minimal call acts on it. `station_create(interface, options, &station)` makes another and `station_destroy` releases one; creation fails with a station-limit error at `max_stations` for that lane, and a transport **never multiplexes silently**. How a station reaches a data call is open (section 11). `max_outstanding_ops` bounds in-flight operations per lane, refining the minimal `max_outstanding_operations` (which covers the IMMEDIATE lane); `threading` says whether calls may be concurrent on one station (serialized, the minimal rule, or concurrent).
 - **Slingshot triggered operations are a native STREAM lane**, not a user-visible mechanism: enqueue is on the host, so all parameters are known when the operation is pre-staged; the stream bumps a counter to trigger it.
 
 **Extension clause 2. Lane semantics** (refines clauses 1, 4, 5). On a STREAM station, *initiation* is enqueue and the operation runs at its place in stream order; every "on return" clause reads "when the lane reaches the call". Parameters are captured at enqueue; buffers stay valid until a lane-ordered flush. Blocking forms are undefined on STREAM stations.
@@ -73,6 +73,7 @@ Why this matters: the memory model puts all atomics on one location in a single 
 | pointer access (1.4 shmem_ptr) | NULL | peer's memory is load/store-mapped (XPMEM, NVLink) |
 | put with signal (1.5) | put, then an atomic set / add with fence-before | hardware does data + flag in one operation |
 | **chained operations** (an advisor's interest) | issue the operations with fence-before or flush between steps | a short dependent list (put then atomic, get then put) submitted to one interface and run without initiator involvement; Slingshot triggered operations and FPGA offload fit; put-with-signal is the length-2 case |
+| **multi-device (multi-rail)** | one interface per PE; the transport picks its device, or stripes internally | at least a `device_list` function (devices and their locality) and an open input naming the device, so shmemlight can open one interface per device and stripe or pick by GPU affinity. All atomics aimed at one target PE go through one designated interface at that target, or striping breaks atomicity |
 | device-side API | none | a path exists for a kernel to issue operations; contract after SC |
 | per-operation completion objects, active messages, collective offload | flush / n/a / shmemlight builds | later |
 

@@ -249,6 +249,21 @@ static inline void shmemc_atomic_nbi(
                   result_memory);
 }
 
+/* Read a word of this PE's own memory that the transport's atomics may write (clause 15): the
+   transport's load when it has one, else an aligned CPU atomic load with acquire ordering.
+   width_bytes is 1, 2, 4 or 8, and address is naturally aligned. */
+static inline uint64_t shmemc_load(const shmemc_operations_t *ops,
+                                   shmemc_interface_t interface_handle, shmemc_memory_t memory,
+                                   const void *address, uint32_t width_bytes) {
+  if (ops->load != NULL) return ops->load(interface_handle, memory, address, width_bytes);
+  switch (width_bytes) {
+    case 1: return __atomic_load_n((const uint8_t *) address, __ATOMIC_ACQUIRE);
+    case 2: return __atomic_load_n((const uint16_t *) address, __ATOMIC_ACQUIRE);
+    case 4: return __atomic_load_n((const uint32_t *) address, __ATOMIC_ACQUIRE);
+    default: return __atomic_load_n((const uint64_t *) address, __ATOMIC_ACQUIRE);
+  }
+}
+
 /* A no-op for a transport whose hardware makes progress. */
 static inline void shmemc_progress(const shmemc_operations_t *ops,
                                    const shmemc_transport_description_t *description,

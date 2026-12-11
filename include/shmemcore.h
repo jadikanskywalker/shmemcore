@@ -95,6 +95,9 @@ typedef uint32_t shmemc_memory_support_t;
 #define SHMEMC_MEMORY_CAN_REGISTER  0x1u  /* registers memory the caller already has (e.g. a NIC) */
 #define SHMEMC_MEMORY_CAN_ALLOCATE  0x2u  /* allocates memory itself, where it likes (e.g. device-
                                              attached coherent memory) */
+#define SHMEMC_MEMORY_LOCAL_ANY     0x4u  /* with CAN_REGISTER or CAN_ALLOCATE: only remote targets
+                                             need registering; any CPU address is a valid local
+                                             buffer with a NULL handle (e.g. XPMEM, implicit ODP) */
 
 /* 2. Addressing. */
 typedef enum {
@@ -102,11 +105,14 @@ typedef enum {
   SHMEMC_ADDRESS_PER_PEER           /* one address per peer (connected transports); peer_address */
 } shmemc_address_scope_t;
 
-/* 3. Delivery order of puts and atomics issued on one interface. */
+/* 3. Delivery order of puts and atomics issued on one interface. "In order" means visibility in
+   target memory: every byte of an earlier put or atomic is visible at the target before any byte
+   of a later one. It is the promise a fence makes, and a missing fence relies on it. In-order
+   completion with out-of-order placement (packet spraying, direct data placement) is NONE. */
 typedef enum {
   SHMEMC_ORDER_NONE = 0,  /* unordered; fences do real work */
-  SHMEMC_ORDER_PER_PEER,  /* in issue order to each peer; missing fence_peer is a no-op */
-  SHMEMC_ORDER_GLOBAL     /* in issue order to all peers; every missing fence is a no-op */
+  SHMEMC_ORDER_PER_PEER,  /* visible in issue order at each peer; missing fence_peer is a no-op */
+  SHMEMC_ORDER_GLOBAL     /* visible in issue order at all peers; every missing fence is a no-op */
 } shmemc_order_t;
 
 /* 4. Progress. */
@@ -133,7 +139,15 @@ typedef struct {
   shmemc_order_t    order;          /* zero: NONE */
   shmemc_progress_t progress;       /* zero: HARDWARE */
 
-  /* atomics; a transport that lists any also accepts atomics aimed at its own PE */
+  /* Most puts, gets and atomics outstanding on one interface between flushes (zero = no limit).
+     shmemlight flushes before it would issue one more, so a transport with a fixed queue never
+     waits inside a data call. Each piece of a split operation counts as one. */
+  size_t max_outstanding_operations;
+
+  /* atomics; a transport that lists any also accepts atomics aimed at its own PE.
+     A width is listed only if its atomics touch exactly width_bytes at the target (native, or
+     masked). A 32-bit operation done as a 64-bit compare-and-swap on the containing word is not
+     atomic against plain stores to the neighbouring bytes, so it is never listed or derived. */
   shmemc_atomic_op_set_t atomic_ops_32;    /* native operations; zero = none; */
   shmemc_atomic_op_set_t atomic_ops_64;    /* COMPARE_SWAP is the minimum when any is offered */
 } shmemc_transport_description_t;
@@ -154,8 +168,10 @@ typedef struct {
      REGISTER/ALLOCATE
         handle non-NULL   the whole buffer lies in memory registered with this interface
         handle NULL       for a put source of at most max_inline_bytes; read it during the call
-   A REGISTER/ALLOCATE transport never receives a non-registered local memory region of more than
-   max_inline_bytes, and never receives a non-registered remote memory region. */
+        handle NULL       with LOCAL_ANY: any CPU address, any size, in use until the flush (a put
+                          source of at most max_inline_bytes is still read during the call)
+   Without LOCAL_ANY, a REGISTER/ALLOCATE transport never receives a non-registered local buffer
+   other than an inline put source. No transport ever receives a non-registered remote target. */
 
 /* A transport named <name> exports `const shmemc_transport_description_t
    shmemc_<name>_description` and `const shmemc_operations_t shmemc_<name>_operations`.
@@ -177,7 +193,9 @@ typedef struct shmemc_operations {
   void (*get_nbi)(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key, uint64_t offset,
                   void *destination, shmemc_memory_t destination_memory, size_t bytes);
 
-  /* Complete every earlier operation (all peers, or one peer). At least one is required. */
+  /* Complete every earlier operation (all peers, or one peer). At least one is required. Once a
+     flush is complete, no operation it covers has any further effect at the target or on its
+     local buffers (no late duplicate or replay). */
   shmemc_flush_status_t (*flush_global)(shmemc_interface_t, shmemc_callback_t callback,
                                         void *callback_argument);
   shmemc_flush_status_t (*flush_peer)(shmemc_interface_t, shmemc_peer_t peer,
@@ -219,6 +237,13 @@ typedef struct shmemc_operations {
   /* Order earlier puts and atomics before later ones (all peers, or one peer). */
   void (*fence_global)(shmemc_interface_t);
   void (*fence_peer)(shmemc_interface_t, shmemc_peer_t peer);
+
+  /* Read a word of this PE's own memory that this transport's atomics may write, coherently
+     with them (clause 15). Local only; never waits for the network. For a transport whose
+     atomic results are not visible to the CPU's aligned atomic loads (an atomic unit that
+     caches values in the device, say). NULL: they are, and shmemlight reads with CPU loads. */
+  uint64_t (*load)(shmemc_interface_t, shmemc_memory_t memory, const void *address,
+                   uint32_t width_bytes);
 } shmemc_operations_t;
 
 /* ---- Is a transport complete? -------------------------------------------------------------- */
@@ -239,6 +264,11 @@ static inline int shmemc_transport_is_complete(const shmemc_transport_descriptio
   if (description->memory_support != SHMEMC_MEMORY_NONE &&
       (operations->memory_register == NULL || description->key_bytes == 0)) {
     return 0;
+  }
+  if ((description->memory_support & SHMEMC_MEMORY_LOCAL_ANY) != 0 &&
+      (description->memory_support &
+       (SHMEMC_MEMORY_CAN_REGISTER | SHMEMC_MEMORY_CAN_ALLOCATE)) == 0) {
+    return 0;   /* LOCAL_ANY alone says nothing: with no registration every buffer is local-any */
   }
   if (description->progress == SHMEMC_PROGRESS_CALLER && operations->progress == NULL) return 0;
   if (description->atomic_ops_32 != SHMEMC_ATOMIC_OPS_NONE ||
