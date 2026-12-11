@@ -17,12 +17,13 @@ Sources and limits: the OpenSHMEM 2.0 realm / worker / executor and `_ap` `_lc` 
 | Memory kinds | GPU memory as a kind besides CPU memory, with traits; `acquire` | description: `local_kinds`, `remote_kinds`; new function `memory_register_kind`; new function `acquire` | everything is HOST |
 | Lanes and stations | stream-ordered and kernel-issued execution; several stations per interface | description: `lanes_by_kind`, `max_stations`, `max_outstanding_ops`, `threading`; new functions `station_create`, `station_destroy` and a way to pass a station to a data call (section 4) | IMMEDIATE lane; the interface is the only station |
 | Relax options | switch off the caller-memory ordering of fence / flush and the release of atomics | station options (with `station_create`) | strict |
-| Local completion and batching | `flush_local`; more-follows and fence-before variants of the data calls | new functions | derived from flush; the plain call |
+| Local completion and batching | `flush_local`; more-follows variants of the data calls | new functions | derived from flush; the plain call |
+| Fenced operations and put with signal | `put_nbi_fenced`, `atomic_nbi_fenced`, `put_signal_nbi` | new optional functions | `fence_peer` then the plain call; put, fence, then the signal as an atomic |
 | Blocking and value forms | `put`, `get`, `put_value`, `get_value`, `atomic` | new optional functions | nbi + flush from a bounce buffer |
 | Completion and fence scope | `completion` (on flush / on return), `fence_scope` (per kind / all kinds) | description fields | on flush; per kind |
 | Cross-transport atomics | a build-file list of transports whose atomics are mutually atomic | build-time list `SHMEMC_COHERENT_ATOMICS` | each transport alone |
 | Usage hints | remote-atomic-target usage, so a transport can place such memory where its atomics are fast | field in `memory_register_kind` options | none |
-| Signals, strided, pointer access, chained operations, device-side API, collective offload, per-operation completion objects, active messages | see section 9 | optional functions, later | built by shmemlight or absent |
+| Strided, pointer access, chained operations, multi-device, device-side API, collective offload, per-operation completion objects, active messages | see section 7 | optional functions, later | built by shmemlight or absent |
 
 ## 3. Memory kinds
 A **memory kind** says what memory is: `KIND_HOST` (ordinary CPU memory) or `KIND_DEVICE` (GPU memory; one GPU vendor per build; add an enum value for another kind). Sets of kinds are bit sets with named constants a transport ORs together: `SHMEMC_KINDS_HOST | SHMEMC_KINDS_DEVICE`.
@@ -44,16 +45,47 @@ A **memory kind** says what memory is: `KIND_HOST` (ordinary CPU memory) or `KIN
 
 **Extension clause 4. Station independence.** Stations on one interface are independent for ordering and completion; they relate only by a flush on the first plus an outside happens-before (thread join, stream event, barrier) before issue on the second. A key stays valid across stations.
 
-## 5. Relaxed ordering, local completion, batching
+## 5. Relaxed ordering, local completion, batching, fenced operations and signals
 - **Relax options** (a station is strict by default; options OR together). They match the memory model's relax-fence and relax-sync options.
   - `RELAX_FENCE`: fence and flush order only network operations, not the caller's own loads and stores. (Turns off the full local barrier that is expensive on GPU memory.)
   - `RELAX_SYNC`: atomics are not ordered after the caller's earlier memory accesses (no implicit release; clause 13 off).
   - shmemlight may create stations with `RELAX_FENCE` and perform the local memory ordering itself once per memory kind, instead of paying it in every transport's fence.
 - **`flush_local(interface, callback, argument)`**: all earlier local buffers are safe to reuse; no delivery claim (the OpenSHMEM 2.0 `quiet_local`). It returns a flush status like `flush_global`. Default: `flush_global`.
 - **More-follows**: a data-call variant (a new optional function) telling the transport that more operations follow at once; it may delay starting until an operation without the hint, `progress`, or a flush (2.0 `_hr`). Default: the plain call.
-- **Fence-before**: a data-call variant that delivers the operation after all earlier puts and atomics to the same peer on the interface. Default: call `fence_peer` first.
 - **`completion`** (description): `ON_FLUSH` (an operation is delivered and visible only once a flush returns) or `ON_RETURN` (every IMMEDIATE operation is delivered and visible before it returns, as with a shared-memory copy). With `ON_RETURN` shmemlight's cross-transport fence does only the local part for that transport.
 - **Blocking and value forms** (all optional): `put` (returns when the source is reusable), `get`, `put_value` / `get_value` (a value of 1, 2, 4 or 8 bytes passed by value), `atomic` (blocking; returns the old value). Default: the nbi form from a bounce buffer, then flush. A transport with fast local completion implements `put` to avoid waiting for the remote acknowledgement.
+
+### 5.1 Fenced operations and put with signal
+Two native NIC features worth measuring against their compositions: a fence carried on the operation itself (a descriptor's fence bit) instead of a separate fence, and data plus a flag delivered as one operation. Both are optional functions; their presence is the declaration (no description field), and each has a default built from minimal calls, so shmemcore-bench can run the same program native and composed on one network.
+
+```c
+/* Like put_nbi / atomic_nbi, delivered after every put and atomic issued earlier on this interface
+   to the same peer. */
+void put_nbi_fenced(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key, uint64_t offset,
+                    const void *source, shmemc_memory_t source_memory, size_t bytes);
+void atomic_nbi_fenced(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key,
+                       uint64_t offset, shmemc_atomic_op_t op, uint32_t width_bytes,
+                       uint64_t operand, uint64_t compare, void *result,
+                       shmemc_memory_t result_memory);
+
+/* Put bytes, then update a 64-bit signal word at the same peer (signal_op SET or ADD); the update
+   is visible only after the data is. */
+void put_signal_nbi(shmemc_interface_t, shmemc_peer_t peer, const shmemc_key_t *key, uint64_t offset,
+                    const void *source, shmemc_memory_t source_memory, size_t bytes,
+                    const shmemc_key_t *signal_key, uint64_t signal_offset,
+                    shmemc_atomic_op_t signal_op, uint64_t signal_value);
+```
+
+| Function | Default when NULL | Admission test (native means cheaper than the default, measured) | How shmemlight uses it |
+|---|---|---|---|
+| `put_nbi_fenced`, `atomic_nbi_fenced` | the derived `fence_peer` (DESIGN.md 5.4), then the plain call; with `order` `PER_PEER` or `GLOBAL`, the plain call alone | a per-operation fence (libfabric `FI_FENCE`, a descriptor fence bit on the FPGA or Slingshot) that does not drain the queue the way a separate fence or flush does | `shmem_fence` becomes a fence-pending bit per peer, and the next put or atomic to that peer is the fenced form (a lazy fence); the flag of put-with-signal's default |
+| `put_signal_nbi` | `put_nbi`, then `atomic_nbi_fenced` with `signal_op` on the signal word, through shmemlight's atomic path (native, derived or gated, DESIGN.md 5.5) | data and signal in one descriptor or one chained submission, with the order enforced by the NIC (a completion write after the data on an FPGA, Slingshot triggered operations, a software transport's handler applying both) | `shmem_put_signal` and `_nbi` (1.5), when the peer's put route is the heap's atomics transport; otherwise the default, across the two transports with shmemlight's cross-transport fence (duty 5) |
+
+The caller's requirements are those of the plain calls: the local-buffer rule, the outstanding-operation limit (a put with signal counts as two operations), the range rules. A transport with `put_signal_nbi` supports both `SET` and `ADD` on 64-bit signal words, whatever its `atomic_ops_64` lists, as a listed atomic supports both its fetching and non-fetching forms; with only one, it does not provide the function. The signal word must be on a heap whose atomics go through this transport (duty 3), which is why shmemlight uses the native form only when the peer's put route and the heap's atomics transport are the same. A put whose source or signal word does not qualify uses the default.
+
+**Extension clause 5. Fenced operations** (refines clause 3). A fenced put or atomic to a peer is delivered after every put and atomic issued earlier on the interface to that peer, and is ordered after the caller's earlier memory accesses, exactly as `fence_peer` followed by the plain call. It orders nothing to other peers and no get results, and it completes nothing.
+
+**Extension clause 6. Put with signal** (refines clauses 2, 7, 13 and 15). The signal update is an atomic of this transport on the signal word: atomic against its other atomics there (clause 7), ordered after the caller's earlier memory accesses (clause 13), and read at the target as clause 15 says. Every byte of the put is visible at the target before the signal update is, whatever `order` says: a PE that observes the update through a wait, a test, `load` or an atomic then observes the data with plain loads. Both are remotely complete at a flush covering the peer; the source is reusable only then.
 
 ## 6. Cross-transport atomics (atomicity domains)
 In the minimal layer a heap sends all its atomics through one transport (duty 3). To let two transports share a heap's atomics (for example shm carrying same-node atomics next to a NIC carrying the rest), the build file lists transport pairs whose atomics are mutually atomic on a memory kind:
@@ -62,7 +94,7 @@ In the minimal layer a heap sends all its atomics through one transport (duty 3)
 
 An **atomicity domain** is a connected group of listed transports (a transport alone by default). A domain is **usable** for a heap if for every ordered pair of images in it, **self included**, some transport in the domain that lists the kind in `atomic_kinds` is connected to the target; for a self-targeted pair, either the transport accepts atomics aimed at its own PE (the minimal rule for every transport that lists atomics) or the domain contains `cpu` for HOST memory, whose atomic instructions then serve self-targeted atomics. The second case needs a description field, added with this extension, that lets a transport say it cannot target its own PE. shmemlight picks the first usable domain in preference order, collectively; every atomic on the heap goes through a transport of that domain. None usable: no atomics.
 
-**Extension clause 5. Atomics across transports** (refines clause 7). Atomics through two different transports are mutually atomic only if the build file lists the pair for that kind.
+**Extension clause 7. Atomics across transports** (refines clause 7). Atomics through two different transports are mutually atomic only if the build file lists the pair for that kind.
 
 Why this matters: the memory model puts all atomics on one location in a single modification order, whatever mechanism performed them, so mixing mechanisms without declared coherence is a conformance bug. Measuring coherence on target hardware (shm vs NIC atomics on CXI host memory; NVLink vs NIC on GH-class nodes) is the open item that gates any entry.
 
@@ -71,8 +103,7 @@ Why this matters: the memory model puts all atomics on one location in a single 
 |---|---|---|
 | strided put / get (1.4 iput / iget) | loop of put / get | hardware gather/scatter or descriptor chains |
 | pointer access (1.4 shmem_ptr) | NULL | peer's memory is load/store-mapped (XPMEM, NVLink) |
-| put with signal (1.5) | put, then an atomic set / add with fence-before | hardware does data + flag in one operation |
-| **chained operations** (an advisor's interest) | issue the operations with fence-before or flush between steps | a short dependent list (put then atomic, get then put) submitted to one interface and run without initiator involvement; Slingshot triggered operations and FPGA offload fit; put-with-signal is the length-2 case |
+| **chained operations** (an advisor's interest) | issue the operations with the fenced forms (section 5.1) or a flush between steps | a short dependent list (put then atomic, get then put) submitted to one interface and run without initiator involvement; Slingshot triggered operations and FPGA offload fit; put-with-signal is the length-2 case |
 | **multi-device (multi-rail)** | one interface per PE; the transport picks its device, or stripes internally | at least a `device_list` function (devices and their locality) and an open input naming the device, so shmemlight can open one interface per device and stripe or pick by GPU affinity. All atomics aimed at one target PE go through one designated interface at that target, or striping breaks atomicity |
 | device-side API | none | a path exists for a kernel to issue operations; contract after SC |
 | per-operation completion objects, active messages, collective offload | flush / n/a / shmemlight builds | later |
